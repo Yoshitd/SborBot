@@ -4,6 +4,11 @@ Talk to your laptop, and an Arduino Uno flips a pin. Speech goes to the OpenAI
 Realtime API (`gpt-realtime-mini`); when the model decides to act, the function
 call lands on the Node server, which writes a command out over USB serial.
 
+The assistant can also **check the weather** (via the free, keyless Open-Meteo
+API) and **open Spotify to play a song** — say "what's the weather in Tokyo?" or
+"play Bohemian Rhapsody". These run entirely on the server; see "Weather &
+Spotify" below.
+
 ```
 Browser (mic+speaker) ──WS──> Node server ──WSS──> OpenAI Realtime API
                                    │
@@ -52,6 +57,21 @@ npm start
 Open <http://localhost:3000>, click **Start**, allow the mic, and say
 "turn on the light". The page shows the transcript and each Arduino action;
 the server console shows what's written to serial.
+
+## Weather & Spotify
+Both are extra tools the model can call, alongside `set_device`.
+
+- **Weather** needs no setup — ask "what's the weather in Paris?" and the server
+  geocodes the place and fetches current conditions from Open-Meteo.
+- **Spotify** is macOS-only (it drives the Spotify desktop app via `osascript`).
+  - With no setup, "play <song>" runs `open spotify:search:<song>`, which opens
+    the Spotify app at the search results.
+  - For real autoplay of the top match, create a Spotify app at
+    <https://developer.spotify.com/dashboard> and put its `SPOTIFY_CLIENT_ID`
+    and `SPOTIFY_CLIENT_SECRET` in `.env`. The server then searches the catalog
+    and tells the desktop app to play that exact track. (Spotify must be
+    installed and you may need to grant macOS automation permission the first
+    time.)
 
 ## Tuning / troubleshooting
 - **Model or audio-format rejected?** The Realtime API moves quickly. The model

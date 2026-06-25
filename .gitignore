@@ -1,0 +1,13 @@
+# Secrets / local config
+.env
+.env.local
+
+# Dependencies
+node_modules/
+
+# macOS
+.DS_Store
+
+# Logs
+*.log
+npm-debug.log*

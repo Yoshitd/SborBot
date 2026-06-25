@@ -9,6 +9,7 @@
 
 import 'dotenv/config';
 import http from 'node:http';
+import { exec } from 'node:child_process';
 import express from 'express';
 import { WebSocketServer, WebSocket } from 'ws';
 import { SerialPort } from 'serialport';
@@ -33,16 +34,19 @@ if (!process.env.OPENAI_API_KEY) {
 
 // The instructions that shape how the assistant behaves.
 const INSTRUCTIONS = `
-You are a home-automation voice assistant wired to an Arduino Uno.
-You can switch physical devices on and off by calling the set_device tool.
-Available devices: "light", "fan", "led".
-When the user asks to turn something on or off, call the tool, then confirm
-in one short spoken sentence. Keep replies brief and friendly. If the user
-asks for a device you do not have, say so plainly.
+You are a friendly voice assistant. You can do three things:
+1. Switch physical devices on and off via the set_device tool.
+   Available devices: "light", "fan", "led".
+2. Report the current weather for a place via the get_weather tool.
+3. Open Spotify and play a song via the play_song tool.
+When the user asks for any of these, call the matching tool, then confirm
+in one short spoken sentence. For weather, read back the temperature and a
+quick description. For a song, confirm what's now playing. Keep replies brief
+and friendly. If the user asks for a device you do not have, say so plainly.
 `.trim();
 
-// The tool the model can call. Keep parameters tight (enums) so the model
-// can't invent a device or state that the Arduino doesn't understand.
+// The tools the model can call. Keep parameters tight (enums) where possible so
+// the model can't invent something the hardware or APIs don't understand.
 const TOOLS = [
   {
     type: 'function',
@@ -55,6 +59,36 @@ const TOOLS = [
         state: { type: 'string', enum: ['on', 'off'] },
       },
       required: ['device', 'state'],
+    },
+  },
+  {
+    type: 'function',
+    name: 'get_weather',
+    description: 'Get the current weather for a city or place name.',
+    parameters: {
+      type: 'object',
+      properties: {
+        location: {
+          type: 'string',
+          description: 'City or place, e.g. "Paris" or "Tokyo, Japan".',
+        },
+      },
+      required: ['location'],
+    },
+  },
+  {
+    type: 'function',
+    name: 'play_song',
+    description: 'Open Spotify and play a song. Pass the song title and, if known, the artist.',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: {
+          type: 'string',
+          description: 'What to play, e.g. "Bohemian Rhapsody by Queen".',
+        },
+      },
+      required: ['query'],
     },
   },
 ];
@@ -90,6 +124,106 @@ function sendToArduino(device, state) {
     console.log('[serial] ->', line.trim());
   } else {
     console.log('[dry-run] would send ->', line.trim());
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Weather (Open-Meteo — free, no API key needed)
+// ---------------------------------------------------------------------------
+// A small slice of the WMO weather codes Open-Meteo returns, mapped to words.
+const WEATHER_CODES = {
+  0: 'clear sky', 1: 'mainly clear', 2: 'partly cloudy', 3: 'overcast',
+  45: 'foggy', 48: 'freezing fog', 51: 'light drizzle', 53: 'drizzle',
+  55: 'heavy drizzle', 61: 'light rain', 63: 'rain', 65: 'heavy rain',
+  71: 'light snow', 73: 'snow', 75: 'heavy snow', 80: 'rain showers',
+  81: 'rain showers', 82: 'violent rain showers', 95: 'thunderstorms',
+  96: 'thunderstorms with hail', 99: 'thunderstorms with hail',
+};
+
+async function getWeather(location) {
+  // 1. Turn the place name into coordinates.
+  const geoUrl = `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(location)}&count=1`;
+  const geo = await fetch(geoUrl).then((r) => r.json());
+  const place = geo.results && geo.results[0];
+  if (!place) return { ok: false, error: `Could not find "${location}".` };
+
+  // 2. Ask for the current conditions there.
+  const wxUrl = `https://api.open-meteo.com/v1/forecast?latitude=${place.latitude}` +
+    `&longitude=${place.longitude}&current=temperature_2m,weather_code,wind_speed_10m`;
+  const wx = await fetch(wxUrl).then((r) => r.json());
+  const cur = wx.current;
+  if (!cur) return { ok: false, error: 'Weather service did not respond.' };
+
+  return {
+    ok: true,
+    location: [place.name, place.country].filter(Boolean).join(', '),
+    temperature_c: cur.temperature_2m,
+    wind_kph: cur.wind_speed_10m,
+    description: WEATHER_CODES[cur.weather_code] || 'unknown conditions',
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Spotify (macOS): search the catalog, then play the top hit in the Spotify app
+// ---------------------------------------------------------------------------
+const SPOTIFY_ID = process.env.SPOTIFY_CLIENT_ID || '';
+const SPOTIFY_SECRET = process.env.SPOTIFY_CLIENT_SECRET || '';
+
+// Run a shell command, resolving with stdout (rejects on non-zero exit).
+function run(cmd) {
+  return new Promise((resolve, reject) => {
+    exec(cmd, (err, stdout) => (err ? reject(err) : resolve(stdout)));
+  });
+}
+
+// Get a client-credentials token (good for catalog search; no user login).
+async function spotifyToken() {
+  const auth = Buffer.from(`${SPOTIFY_ID}:${SPOTIFY_SECRET}`).toString('base64');
+  const res = await fetch('https://accounts.spotify.com/api/token', {
+    method: 'POST',
+    headers: {
+      Authorization: `Basic ${auth}`,
+      'Content-Type': 'application/x-www-form-urlencoded',
+    },
+    body: 'grant_type=client_credentials',
+  }).then((r) => r.json());
+  return res.access_token;
+}
+
+async function playSong(query) {
+  if (process.platform !== 'darwin') {
+    return { ok: false, error: 'Playing Spotify is only wired up for macOS right now.' };
+  }
+
+  // With Spotify API credentials we can find the exact track and autoplay it.
+  if (SPOTIFY_ID && SPOTIFY_SECRET) {
+    try {
+      const token = await spotifyToken();
+      const url = `https://api.spotify.com/v1/search?type=track&limit=1&q=${encodeURIComponent(query)}`;
+      const data = await fetch(url, {
+        headers: { Authorization: `Bearer ${token}` },
+      }).then((r) => r.json());
+      const track = data.tracks && data.tracks.items && data.tracks.items[0];
+      if (track) {
+        const title = `${track.name} — ${track.artists.map((a) => a.name).join(', ')}`;
+        // Tell the Spotify desktop app to play this exact track URI.
+        await run(`osascript -e 'tell application "Spotify" to play track "${track.uri}"'`);
+        console.log('[spotify] playing', title);
+        return { ok: true, playing: title };
+      }
+    } catch (err) {
+      console.error('[spotify] API path failed:', err.message);
+      // fall through to the open-search fallback below
+    }
+  }
+
+  // No credentials (or search failed): just open Spotify at the search results.
+  try {
+    await run(`open "spotify:search:${encodeURIComponent(query)}"`);
+    console.log('[spotify] opened search for', query);
+    return { ok: true, opened_search: query };
+  } catch (err) {
+    return { ok: false, error: `Could not open Spotify: ${err.message}` };
   }
 }
 
@@ -194,16 +328,43 @@ wss.on('connection', (browser) => {
   });
 
   // Execute a tool call, then hand the result back so the model can confirm.
-  function handleToolCall(evt) {
+  async function handleToolCall(evt) {
     let args = {};
     try { args = JSON.parse(evt.arguments || '{}'); } catch {}
     console.log('[tool]', evt.name, args);
 
     let result = { ok: false, error: 'unknown tool' };
+
     if (evt.name === 'set_device' && args.device && args.state) {
       sendToArduino(args.device, args.state);
       result = { ok: true, device: args.device, state: args.state };
       sendToBrowser({ type: 'tool', device: args.device, state: args.state });
+
+    } else if (evt.name === 'get_weather' && args.location) {
+      try {
+        result = await getWeather(args.location);
+      } catch (err) {
+        result = { ok: false, error: `Weather lookup failed: ${err.message}` };
+      }
+      if (result.ok) {
+        sendToBrowser({
+          type: 'info', label: 'weather',
+          text: `${result.location}: ${result.temperature_c}°C, ${result.description}`,
+        });
+      }
+
+    } else if (evt.name === 'play_song' && args.query) {
+      try {
+        result = await playSong(args.query);
+      } catch (err) {
+        result = { ok: false, error: `Spotify failed: ${err.message}` };
+      }
+      if (result.ok) {
+        sendToBrowser({
+          type: 'info', label: 'spotify',
+          text: result.playing || `searching "${result.opened_search}"`,
+        });
+      }
     }
 
     // Return the tool output, then ask the model to continue (it will speak).
