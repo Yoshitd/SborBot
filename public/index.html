@@ -1,0 +1,412 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>sborbot</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    font-family: ui-sans-serif, system-ui, "SF Pro Display", sans-serif;
+    background: radial-gradient(ellipse at 50% 40%, #1f0a18 0%, #0d050b 70%, #050204 100%);
+    color: #ffd6ee; overflow: hidden;
+  }
+
+  /* the reactive orb fills the scene */
+  #orb { position: fixed; inset: 0; width: 100%; height: 100%; display: block; z-index: 0; }
+
+  /* top-left wordmark */
+  .brand {
+    position: fixed; top: 22px; left: 26px; z-index: 2;
+    display: flex; align-items: center; gap: 12px;
+  }
+  .brand h1 {
+    font-size: 15px; font-weight: 600; letter-spacing: .42em; margin: 0;
+    color: #ff8fd0; text-shadow: 0 0 18px rgba(255,90,180,.6);
+  }
+  .dot {
+    width: 9px; height: 9px; border-radius: 50%; background: #402a36;
+    transition: all .3s;
+  }
+  .dot.live { background: #ff6ec7; box-shadow: 0 0 14px #ff6ec7; }
+  .dot.err  { background: #ff5d5d; box-shadow: 0 0 14px #ff5d5d; }
+
+  #status {
+    position: fixed; top: 26px; left: 0; right: 0; text-align: center; z-index: 2;
+    font-size: 12px; letter-spacing: .34em; text-transform: uppercase;
+    color: #b56f93; pointer-events: none;
+  }
+
+  /* controls, centered below the orb */
+  .controls {
+    position: fixed; left: 0; right: 0; bottom: 38px; z-index: 2;
+    display: flex; justify-content: center; gap: 14px;
+  }
+  button {
+    font: inherit; font-size: 13px; letter-spacing: .12em; text-transform: uppercase;
+    padding: 12px 30px; border-radius: 999px; cursor: pointer;
+    color: #ffd0ec; background: rgba(64,20,46,.45);
+    border: 1px solid rgba(255,120,200,.35);
+    backdrop-filter: blur(8px);
+    box-shadow: 0 0 22px rgba(220,40,140,.18), inset 0 0 12px rgba(255,80,180,.12);
+    transition: all .2s;
+  }
+  button:hover:not(:disabled) {
+    background: rgba(96,30,68,.6); border-color: rgba(255,150,210,.7);
+    box-shadow: 0 0 30px rgba(255,80,180,.4);
+  }
+  button.stop { color: #ffc4dd; border-color: rgba(255,110,160,.4); }
+  button.stop:hover:not(:disabled) { box-shadow: 0 0 30px rgba(255,90,150,.35); }
+  button:disabled { opacity: .35; cursor: default; }
+
+  /* transcript: translucent panel, bottom-right */
+  #log {
+    position: fixed; right: 22px; bottom: 100px; z-index: 2;
+    width: min(340px, 80vw); max-height: 42vh; overflow-y: auto;
+    padding: 4px; font-size: 13.5px; line-height: 1.5;
+    mask-image: linear-gradient(to bottom, transparent 0, #000 26px);
+  }
+  #log::-webkit-scrollbar { width: 0; }
+  .turn { margin-bottom: 12px; animation: rise .35s ease both; }
+  @keyframes rise { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+  .who { font-size: 10px; letter-spacing: .22em; text-transform: uppercase; color: #95547d; margin-bottom: 2px; }
+  .you { color: #ffd6ec; }
+  .bot { color: #ff7fd4; text-shadow: 0 0 12px rgba(255,80,180,.4); }
+  .act { color: #ff7ac8; font-size: 12.5px; text-shadow: 0 0 12px rgba(255,80,200,.35); }
+</style>
+</head>
+<body>
+  <canvas id="orb"></canvas>
+
+  <div class="brand">
+    <span id="dot" class="dot"></span>
+    <h1>S B O R B O T</h1>
+  </div>
+  <div id="status">offline</div>
+
+  <div id="log"></div>
+
+  <div class="controls">
+    <button id="startBtn">Activate</button>
+    <button id="stopBtn" class="stop" disabled>Stand down</button>
+  </div>
+
+<script>
+const SAMPLE_RATE = 24000;
+
+let ws = null;
+let audioCtx = null;
+let micNode = null;
+let micStream = null;
+
+// playback scheduling
+let nextTime = 0;
+const activeSources = new Set();
+
+// reactive audio levels that drive the orb (0..~1, decaying each frame)
+let micLevel = 0;   // how loud you are
+let botLevel = 0;   // how loud the assistant is
+
+const startBtn = document.getElementById('startBtn');
+const stopBtn  = document.getElementById('stopBtn');
+const statusEl = document.getElementById('status');
+const dotEl    = document.getElementById('dot');
+const logEl    = document.getElementById('log');
+
+let assistantTurnEl = null;
+
+function setStatus(text, state) {
+  statusEl.textContent = text;
+  dotEl.className = 'dot' + (state ? ' ' + state : '');
+}
+
+function addTurn(cls, who, text) {
+  const wrap = document.createElement('div');
+  wrap.className = 'turn';
+  wrap.innerHTML = `<div class="who"></div><div class="${cls}"></div>`;
+  wrap.querySelector('.who').textContent = who;
+  wrap.querySelector('div:last-child').textContent = text;
+  logEl.appendChild(wrap);
+  logEl.scrollTop = logEl.scrollHeight;
+  return wrap.querySelector('div:last-child');
+}
+
+// root-mean-square loudness of a Float32 audio frame
+function rms(f32) {
+  let sum = 0;
+  for (let i = 0; i < f32.length; i++) sum += f32[i] * f32[i];
+  return Math.sqrt(sum / f32.length);
+}
+
+// --- base64 <-> PCM16 helpers ---
+function floatToBase64PCM16(float32) {
+  const int16 = new Int16Array(float32.length);
+  for (let i = 0; i < float32.length; i++) {
+    const s = Math.max(-1, Math.min(1, float32[i]));
+    int16[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+  }
+  const bytes = new Uint8Array(int16.buffer);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin);
+}
+
+function base64PCM16ToFloat32(b64) {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  const int16 = new Int16Array(bytes.buffer);
+  const f32 = new Float32Array(int16.length);
+  for (let i = 0; i < int16.length; i++) f32[i] = int16[i] / 0x8000;
+  return f32;
+}
+
+// --- playback ---
+function playChunk(f32) {
+  // feed the orb: the assistant is speaking
+  botLevel = Math.max(botLevel, Math.min(1, rms(f32) * 6));
+
+  const buf = audioCtx.createBuffer(1, f32.length, SAMPLE_RATE);
+  buf.getChannelData(0).set(f32);
+  const src = audioCtx.createBufferSource();
+  src.buffer = buf;
+  src.connect(audioCtx.destination);
+
+  const now = audioCtx.currentTime;
+  if (nextTime < now) nextTime = now + 0.04;
+  src.start(nextTime);
+  nextTime += buf.duration;
+
+  activeSources.add(src);
+  src.onended = () => activeSources.delete(src);
+}
+
+function clearPlayback() {
+  for (const s of activeSources) { try { s.stop(); } catch {} }
+  activeSources.clear();
+  nextTime = 0;
+}
+
+// ---------------------------------------------------------------------------
+// The orb — a growing, glowing sphere that breathes with the conversation
+// ---------------------------------------------------------------------------
+const canvas = document.getElementById('orb');
+const ctx = canvas.getContext('2d');
+let dpr = 1;
+
+function resize() {
+  dpr = Math.min(window.devicePixelRatio || 1, 2);
+  canvas.width = Math.floor(innerWidth * dpr);
+  canvas.height = Math.floor(innerHeight * dpr);
+}
+addEventListener('resize', resize);
+resize();
+
+function mix(a, b, t) {
+  return [a[0] + (b[0]-a[0])*t, a[1] + (b[1]-a[1])*t, a[2] + (b[2]-a[2])*t];
+}
+const rgb = (c, a) => `rgba(${c[0]|0},${c[1]|0},${c[2]|0},${a})`;
+
+const LISTEN = [255, 110, 199];  // pink when idle / listening
+const SPEAK  = [255, 170, 230];  // bright magenta-pink when the assistant talks
+const live = () => ws && ws.readyState === WebSocket.OPEN;
+
+// a few helpers for the HUD
+function ring(cx, cy, r, a0, a1, color, width, glow) {
+  ctx.strokeStyle = color;
+  ctx.lineWidth = width;
+  ctx.shadowColor = color;
+  ctx.shadowBlur = glow || 0;
+  ctx.beginPath();
+  ctx.arc(cx, cy, r, a0, a1);
+  ctx.stroke();
+  ctx.shadowBlur = 0;
+}
+
+function draw() {
+  requestAnimationFrame(draw);
+  const w = innerWidth, h = innerHeight;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+
+  // decay the reactive levels so the reticle settles when it goes quiet
+  micLevel *= 0.90;
+  botLevel *= 0.90;
+
+  const t = performance.now() / 1000;
+  const breathe = live() ? (Math.sin(t * 1.6) * 0.5 + 0.5) * 0.06 : 0;
+  const level = Math.min(1, Math.max(micLevel, botLevel) + breathe);
+
+  const cx = w / 2, cy = h / 2;
+  const R = Math.min(w, h) * 0.30;     // overall reticle radius (fixed, like a HUD)
+  const speakMix = Math.min(1, botLevel * 1.6);
+  const col = mix(LISTEN, SPEAK, speakMix);
+  const dim = mix(col, [120, 40, 90], 0.45);   // muted version for static structure
+
+  // everything glows additively, holographic-style
+  ctx.globalCompositeOperation = 'lighter';
+
+  // --- soft central halo that grows with audio ---
+  const halo = ctx.createRadialGradient(cx, cy, 0, cx, cy, R * (0.9 + level));
+  halo.addColorStop(0, rgb(col, 0.22 + level * 0.45));
+  halo.addColorStop(0.5, rgb(col, 0.06));
+  halo.addColorStop(1, rgb(col, 0));
+  ctx.fillStyle = halo;
+  ctx.fillRect(0, 0, w, h);
+
+  // --- outer tick ring (fixed scale marks, like a gauge) ---
+  const ticks = 80;
+  for (let i = 0; i < ticks; i++) {
+    const a = (i / ticks) * Math.PI * 2;
+    const major = i % 5 === 0;
+    const r0 = R * 1.16;
+    const r1 = r0 + (major ? 14 : 7);
+    ctx.strokeStyle = rgb(dim, major ? 0.5 : 0.22);
+    ctx.lineWidth = major ? 1.6 : 1;
+    ctx.beginPath();
+    ctx.moveTo(cx + Math.cos(a) * r0, cy + Math.sin(a) * r0);
+    ctx.lineTo(cx + Math.cos(a) * r1, cy + Math.sin(a) * r1);
+    ctx.stroke();
+  }
+  ring(cx, cy, R * 1.16, 0, Math.PI * 2, rgb(dim, 0.3), 1, 0);
+
+  // --- outer rotating segmented arc (4 dashes with gaps) ---
+  const segR = R * 1.05;
+  for (let i = 0; i < 4; i++) {
+    const a0 = t * 0.4 + i * (Math.PI / 2);
+    ring(cx, cy, segR, a0, a0 + 0.9, rgb(col, 0.6), 2, 8 + level * 14);
+  }
+
+  // --- counter-rotating thin ring with a single bright marker ---
+  ring(cx, cy, R * 0.92, 0, Math.PI * 2, rgb(dim, 0.25), 1, 0);
+  const mk = -t * 0.7;
+  ring(cx, cy, R * 0.92, mk, mk + 0.5, rgb(col, 0.8), 2, 10);
+
+  // --- reactive circular waveform around the core ---
+  const baseR = R * 0.6;
+  const pts = 180;
+  ctx.lineWidth = 1.6;
+  ctx.strokeStyle = rgb(mix(col, [255, 255, 255], 0.3), 0.85);
+  ctx.shadowColor = rgb(col, 1);
+  ctx.shadowBlur = 6 + level * 16;
+  ctx.beginPath();
+  for (let i = 0; i <= pts; i++) {
+    const a = (i / pts) * Math.PI * 2;
+    // spiky, audio-driven radius — fakes a spectrum from the overall level
+    const wob = Math.sin(a * 6 + t * 4) * Math.sin(a * 13 - t * 2.3) * Math.sin(a * 3 + t);
+    const rr = baseR * (1 + level * (0.35 + 0.65 * Math.abs(wob)));
+    const x = cx + Math.cos(a) * rr, y = cy + Math.sin(a) * rr;
+    i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
+  }
+  ctx.closePath();
+  ctx.stroke();
+  ctx.shadowBlur = 0;
+
+  // --- inner spinning reticle: two crossed arcs + crosshair ---
+  ring(cx, cy, R * 0.42, t * 0.9, t * 0.9 + 2.2, rgb(col, 0.5), 1.4, 6);
+  ring(cx, cy, R * 0.42, t * 0.9 + Math.PI, t * 0.9 + Math.PI + 2.2, rgb(col, 0.5), 1.4, 6);
+
+  // --- bright reactive core dot ---
+  const cr = R * (0.04 + level * 0.10);
+  const core = ctx.createRadialGradient(cx, cy, 0, cx, cy, cr * 3);
+  core.addColorStop(0, rgb(mix(col, [255, 255, 255], 0.6), 0.95));
+  core.addColorStop(0.4, rgb(col, 0.7));
+  core.addColorStop(1, rgb(col, 0));
+  ctx.fillStyle = core;
+  ctx.beginPath();
+  ctx.arc(cx, cy, cr * 3, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.globalCompositeOperation = 'source-over';
+}
+draw();
+
+// --- start / stop ---
+async function start() {
+  startBtn.disabled = true;
+  setStatus('connecting');
+
+  audioCtx = new AudioContext({ sampleRate: SAMPLE_RATE });
+  await audioCtx.audioWorklet.addModule('mic-processor.js');
+
+  micStream = await navigator.mediaDevices.getUserMedia({
+    audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
+  });
+  const source = audioCtx.createMediaStreamSource(micStream);
+  micNode = new AudioWorkletNode(audioCtx, 'mic-processor');
+  source.connect(micNode);
+  // Do NOT connect micNode to destination — we don't want to hear ourselves.
+
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  ws = new WebSocket(`${proto}://${location.host}`);
+
+  ws.onopen = () => {
+    setStatus('listening', 'live');
+    stopBtn.disabled = false;
+    micNode.port.onmessage = (e) => {
+      micLevel = Math.max(micLevel, Math.min(1, rms(e.data) * 8)); // drive the orb
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'audio', audio: floatToBase64PCM16(e.data) }));
+      }
+    };
+  };
+
+  ws.onmessage = (e) => {
+    const msg = JSON.parse(e.data);
+    switch (msg.type) {
+      case 'audio':
+        playChunk(base64PCM16ToFloat32(msg.audio));
+        break;
+      case 'clear':
+        clearPlayback();
+        assistantTurnEl = null;
+        break;
+      case 'user_text':
+        if (msg.text) addTurn('you', 'you', msg.text);
+        break;
+      case 'assistant_text':
+        if (!assistantTurnEl) assistantTurnEl = addTurn('bot', 'sborbot', '');
+        assistantTurnEl.textContent += msg.delta || '';
+        logEl.scrollTop = logEl.scrollHeight;
+        break;
+      case 'tool':
+        addTurn('act', 'arduino', `${msg.device} → ${msg.state}`);
+        assistantTurnEl = null;
+        break;
+      case 'info':
+        addTurn('act', msg.label, msg.text);
+        assistantTurnEl = null;
+        break;
+      case 'status':
+        if (msg.status === 'error') setStatus('error', 'err');
+        break;
+    }
+  };
+
+  ws.onclose = () => { setStatus('offline'); cleanup(); };
+  ws.onerror = () => setStatus('connection error', 'err');
+}
+
+function stop() {
+  if (ws) ws.close();
+  cleanup();
+  setStatus('offline');
+}
+
+function cleanup() {
+  clearPlayback();
+  if (micStream) micStream.getTracks().forEach((t) => t.stop());
+  if (audioCtx) audioCtx.close();
+  micStream = null; micNode = null; audioCtx = null; ws = null;
+  assistantTurnEl = null;
+  startBtn.disabled = false;
+  stopBtn.disabled = true;
+}
+
+startBtn.onclick = start;
+stopBtn.onclick = stop;
+</script>
+</body>
+</html>
