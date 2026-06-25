@@ -1,0 +1,17 @@
+{
+  "name": "voice-arduino",
+  "version": "1.0.0",
+  "description": "Talk to your laptop, control an Arduino Uno via OpenAI Realtime API",
+  "type": "module",
+  "scripts": {
+    "start": "node server.js",
+    "ports": "node -e \"import('serialport').then(m=>m.SerialPort.list()).then(p=>console.log(p.map(x=>x.path)))\""
+  },
+  "dependencies": {
+    "@serialport/parser-readline": "^12.0.0",
+    "dotenv": "^16.4.5",
+    "express": "^4.19.2",
+    "serialport": "^12.0.0",
+    "ws": "^8.18.0"
+  }
+}
